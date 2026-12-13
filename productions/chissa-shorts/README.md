@@ -2,8 +2,27 @@
 
 Brano: "Chissà" di Gera Quellovero (https://youtu.be/XDhEYAbtHaM).
 
-**Stato:** la pipeline è pronta e provata su un audio segnaposto (`make_demo.py`: beat sintetico più voce TTS, non la canzone).
-Il brano vero non è nel repo: da questo ambiente YouTube blocca il download (HTTP 429), quindi va caricato a mano in `audio/`.
+**Stato:** 3 short renderizzati da `audio/chissa.mp3` (caricato dall'utente; non è nel repo, come i render in `build/`):
+
+| file | pezzo | stile | contenuto |
+|---|---|---|---|
+| chissa_short01.mp4 | 47.6 → 72.1 s | smoke | pre-ritornello + ritornello ("Chissà se questa sarà la mia vita") |
+| chissa_short02.mp4 | 107.35 → 135.4 s | tiles | seconda strofa ("Scrivere mi fa bene…") |
+| chissa_short03.mp4 | 14.3 → 39.0 s | smoke | prima strofa ("Mamma che casino…") |
+
+`chissa_testo.txt` contiene il testo ricostruito confrontando due modelli Whisper (medium e large-v3-turbo). Le parole dubbie
+sono "si somma non sembra che strilli" (Whisper sente "strigli") e "la mia Punto" (Whisper sente "punta").
+Lo short del ritornello si ferma prima di "Sono stanco ma / piuttosto mi ammazzo": è stato scelto apposta.
+
+Comando:
+```
+cp chissa_testo.txt audio/
+python3 lyric_shorts.py audio/chissa.mp3 --lyrics audio/chissa_testo.txt \
+    --starts 47.6:72.1,107.35:135.4,14.3:39.0 --styles smoke,tiles,smoke \
+    --title "CHISSÀ" --artist "GERA QUELLOVERO" --name chissa
+```
+
+`make_demo.py` genera un audio segnaposto (beat più voce TTS) per provare la pipeline senza il brano.
 
 ## Uso
 

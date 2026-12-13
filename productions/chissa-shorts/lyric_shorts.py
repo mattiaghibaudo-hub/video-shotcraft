@@ -110,6 +110,16 @@ def norm_tok(s):
 
 def align_lyrics(words, text):
     """Testo ufficiale sui tempi di Whisper. Ritorna (start, end, parola, fine_riga)."""
+    # Whisper spesso spezza le parole tronche ("Chi" + "sa" per "chissà"): le riunisce se il testo le ha unite
+    lyr = {norm_tok(t) for t in text.split()}
+    merged = []
+    for w in words:
+        if merged and ((norm_tok(merged[-1][2]), norm_tok(w[2])) == ("chi", "sa")
+                       or (norm_tok(merged[-1][2]) not in lyr and norm_tok(merged[-1][2] + w[2]) in lyr)):
+            merged[-1] = (merged[-1][0], w[1], merged[-1][2] + w[2])
+        else:
+            merged.append(w)
+    words = [(s, e, "chissà" if norm_tok(x) == "chisa" else x) for s, e, x in merged]
     toks = []
     for line in text.splitlines():
         parts = line.split()
@@ -146,7 +156,7 @@ WEAK = {"il", "lo", "la", "i", "gli", "le", "un", "una", "uno", "di", "a", "da",
         "ma", "che", "come", "è", "del", "della", "al", "nel", "non", "ci", "mi", "ti", "si", "se", "ne", "tu", "io"}
 
 
-def chunks(words, max_words=4, max_chars=20):
+def chunks(words, max_words=4, max_chars=26):
     cur = []
     for w in words:
         cur.append(w)
@@ -227,7 +237,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 # ----------------------------------------------------------------------------- scelta segmenti
 def pick_segments(words, feat, total, dur, count, starts=None):
     if starts:
-        return [snap(words, s, total, dur) for s in starts]
+        return [s if isinstance(s, tuple) else (snap(words, s, total, dur), dur) for s in starts]
     t = np.arange(len(feat["rms"])) / FPS
     voc = np.zeros_like(t)
     for s, e, *_ in words:
@@ -256,7 +266,7 @@ def pick_segments(words, feat, total, dur, count, starts=None):
             chosen.append(s)
         if len(chosen) == count:
             break
-    return sorted(snap(words, s, total, dur) for s in chosen)
+    return sorted((snap(words, s, total, dur), dur) for s in chosen)
 
 
 def snap(words, s, total, dur):
@@ -356,6 +366,9 @@ def finish(img, i, f):
     # vignettatura + sbavatura calda a sinistra (light leak) sui bassi
     vig = 1 - 0.75 * (((XX / RW - 0.5) * 1.3) ** 2 + ((YY / RH - 0.47) * 1.05) ** 2)
     img = img * np.clip(vig, 0.15, 1)[..., None]
+    # ombra morbida dietro testo e titolo: leggibili anche quando il fondo diventa chiaro
+    band = 0.62 * np.exp(-((YY / RH - 0.60) / 0.11) ** 2) + 0.45 * np.exp(-((YY / RH - 0.08) / 0.06) ** 2)
+    img = img * (1 - band)[..., None]
     leak = np.exp(-((XX / RW) / 0.18) ** 2) * (0.08 + 0.3 * f["bass"])
     img = img + leak[..., None] * np.array([90, 46, 12])
     # graffi e polvere da pellicola
@@ -419,7 +432,7 @@ def main():
     ap.add_argument("--lyrics", help="testo ufficiale .txt (una riga per verso): consigliato per il rap")
     ap.add_argument("--count", type=int, default=3)
     ap.add_argument("--dur", type=float, default=25)
-    ap.add_argument("--starts", help="secondi di inizio scelti a mano, es. 32,71.5,118")
+    ap.add_argument("--starts", help="inizi scelti a mano, es. 32,71.5 oppure inizio:fine, es. 47.6:72.1")
     ap.add_argument("--styles", default="smoke,tiles", help="stili a rotazione: smoke,tiles")
     ap.add_argument("--title", default="")
     ap.add_argument("--artist", default="")
@@ -442,12 +455,15 @@ def main():
     total = len(a) / SR
     feat = features(a, SR)
     dur = min(args.dur, total)
-    starts = [float(x) for x in args.starts.split(",")] if args.starts else None
+    starts = None
+    if args.starts:  # "32" (durata --dur) oppure "32:57.5" (inizio:fine)
+        starts = [tuple(map(float, x.split(":"))) if ":" in x else float(x) for x in args.starts.split(",")]
+        starts = [(x[0], x[1] - x[0]) if isinstance(x, tuple) else x for x in starts]
     segs = pick_segments(words, feat, total, dur, args.count, starts)
     styles = args.styles.split(",")
     name = args.name or audio.stem
     report = []
-    for k, s in enumerate(segs):
+    for k, (s, dur) in enumerate(segs):
         style = styles[k % len(styles)]
         dst = out / f"{name}_short{k + 1:02d}.mp4"
         nch = render(audio, s, dur, feat, words, dst, style, k + 1, args.title, args.artist, args.workers)
