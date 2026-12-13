@@ -18,7 +18,6 @@ import re
 import subprocess
 import tempfile
 import wave
-from difflib import SequenceMatcher
 from multiprocessing import Pool
 from pathlib import Path
 
@@ -108,6 +107,40 @@ def norm_tok(s):
     return re.sub(r"[^\w]", "", s.lower())
 
 
+def nw_align(A, B, match=3, mis=-1, gap=-1):
+    """Allineamento globale (Needleman-Wunsch): coppie (i, j) con A[i] == B[j].
+    A differenza del "blocco più lungo", non aggancia un ritornello alla sua ripetizione sbagliata."""
+    n, m = len(A), len(B)
+    S = np.zeros((n + 1, m + 1), np.int32)
+    S[:, 0] = np.arange(n + 1) * gap
+    S[0, :] = np.arange(m + 1) * gap
+    P = np.zeros((n + 1, m + 1), np.int8)   # 0 diag, 1 su, 2 sinistra
+    Bv = np.array(B, dtype=object)
+    for i in range(1, n + 1):
+        sc = np.where(Bv == A[i - 1], match, mis)
+        diag = S[i - 1, :-1] + sc
+        up = S[i - 1, 1:] + gap
+        best = np.maximum(diag, up)
+        P[i, 1:] = np.where(diag >= up, 0, 1)
+        row = S[i]
+        for j in range(1, m + 1):   # il passo "sinistra" dipende dalla riga corrente
+            v = best[j - 1]
+            if row[j - 1] + gap > v:
+                v, P[i, j] = row[j - 1] + gap, 2
+            row[j] = v
+    i, j, out = n, m, []
+    while i > 0 and j > 0:
+        if P[i, j] == 0:
+            if A[i - 1] == B[j - 1]:
+                out.append((i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif P[i, j] == 1:
+            i -= 1
+        else:
+            j -= 1
+    return out[::-1]
+
+
 def align_lyrics(words, text):
     """Testo ufficiale sui tempi di Whisper. Ritorna (start, end, parola, fine_riga)."""
     # Whisper spesso spezza le parole tronche ("Chi" + "sa" per "chissà"): le riunisce se il testo le ha unite
@@ -127,11 +160,9 @@ def align_lyrics(words, text):
             toks.append([p, j == len(parts) - 1])
     if not toks:
         return []
-    sm = SequenceMatcher(None, [norm_tok(w[2]) for w in words], [norm_tok(t[0]) for t in toks], autojunk=False)
     times = [None] * len(toks)
-    for a, b, size in sm.get_matching_blocks():
-        for k in range(size):
-            times[b + k] = (words[a + k][0], words[a + k][1])
+    for a, b in nw_align([norm_tok(w[2]) for w in words], [norm_tok(t[0]) for t in toks]):
+        times[b] = (words[a][0], words[a][1])
     known = [i for i, t in enumerate(times) if t]
     if not known:
         raise SystemExit("Nessuna parola del testo coincide con la trascrizione: controlla il file --lyrics.")
@@ -183,7 +214,7 @@ def esc(s):
     return s.replace("{", "(").replace("}", ")").replace("\\", "")
 
 
-def write_ass(words, t0, dur, path, title, artist):
+def write_ass(words, t0, dur, path, title, artist, accent="F2A64A"):
     seg = [(s - t0, e - t0, w, eol) for s, e, w, eol in words if s >= t0 - 0.05 and e <= t0 + dur - 0.2]
     ch = [c for c in chunks(seg)]
     hdr = f"""[Script Info]
@@ -207,7 +238,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ev.append(f"Dialogue: 1,{ass_time(0)},{ass_time(dur)},Artist,,0,0,0,,{{\\fad(400,600)}}{esc(artist.upper())}")
     if title:
         ev.append(f"Dialogue: 1,{ass_time(0)},{ass_time(dur)},Title,,0,0,0,,{{\\fad(400,600)}}{esc(title.upper())}")
-    AMBER, DIM, WHITE = "&H4AA6F2&", "&HFFFFFF&", "&HFFFFFF&"
+    AMBER, DIM, WHITE = f"&H{accent[4:6]}{accent[2:4]}{accent[0:2]}&", "&HFFFFFF&", "&HFFFFFF&"
     # testo un po' sotto il centro: lontano dalla UI in basso e dai pulsanti a destra
     pos = f"\\pos({(110 + W - 170) // 2},{int(H * 0.60)})"
     for k, c in enumerate(ch):
@@ -300,6 +331,7 @@ def init_textures():
     T["b"] = texture(512, 2.0, 2)
     T["c"] = texture(512, 2.2, 3)
     T["d"] = texture(256, 1.2, 4)
+    T["e"] = texture(256, 0.7, 5)
 
 
 def samp(tex, x, y):
@@ -361,7 +393,199 @@ def bg_tiles(f, seed):
 STYLES = {"smoke": bg_smoke, "tiles": bg_tiles}
 
 
-def finish(img, i, f):
+# ----------------------------------------------------------------------------- stili "sad" (notte, blu freddi)
+LAYERS = {}
+
+
+def _disk(img, cx, cy, r, col, a, edge=2.5, rim=0.0):
+    x0, x1 = int(max(cx - r - 3, 0)), int(min(cx + r + 4, RW))
+    y0, y1 = int(max(cy - r - 3, 0)), int(min(cy + r + 4, RH))
+    if x0 >= x1 or y0 >= y1:
+        return
+    d = np.sqrt((XX[y0:y1, x0:x1] - cx) ** 2 + (YY[y0:y1, x0:x1] - cy) ** 2)
+    m = smoothstep(r, r - edge, d) * (1 + rim * (d / r) ** 6)
+    img[y0:y1, x0:x1] += m[..., None] * np.array(col) * a
+
+
+def layers(style, seed):
+    key = (style, seed)
+    if key in LAYERS:
+        return LAYERS[key]
+    rng = np.random.default_rng(seed * 101 + 7)
+    L = {}
+    if style == "rain":
+        # luci della città fuori fuoco: canvas largo 2x e ripetibile, così lo scorrimento non mostra tagli
+        from scipy.ndimage import gaussian_filter
+        cols = [(255, 172, 96), (255, 196, 130), (110, 160, 255), (255, 84, 74), (220, 230, 255)]
+        prob = [0.32, 0.18, 0.3, 0.1, 0.1]
+        W2 = RW * 2
+        gy_, gx_ = np.mgrid[0:RH, 0:W2].astype(np.float32)
+        for name, n, rr, a, blur in (("far", 130, (4, 12), 0.75, 1.5), ("near", 22, (26, 60), 0.55, 4.0)):
+            img = np.zeros((RH, W2, 3), np.float32)
+            for _ in range(n):
+                c = np.array(cols[rng.choice(5, p=prob)], np.float32)
+                cx, r = rng.uniform(0, W2), rng.uniform(*rr)
+                cy = RH * (0.35 + 0.6 * rng.beta(2.2, 1.6))   # più luci in basso: la strada
+                av = rng.uniform(0.35, 1.0) * a
+                for off in (-W2, 0, W2):
+                    x0, x1 = int(max(cx + off - r - 3, 0)), int(min(cx + off + r + 4, W2))
+                    y0, y1 = int(max(cy - r - 3, 0)), int(min(cy + r + 4, RH))
+                    if x0 >= x1 or y0 >= y1:
+                        continue
+                    d = np.sqrt((gx_[y0:y1, x0:x1] - cx - off) ** 2 + (gy_[y0:y1, x0:x1] - cy) ** 2)
+                    m = smoothstep(r, r - 3, d) * (0.75 + 0.35 * (d / r) ** 4)
+                    img[y0:y1, x0:x1] += m[..., None] * c * av
+            L[name] = gaussian_filter(img, (blur, blur, 0), mode="wrap")
+        # gocce ferme sul vetro: bordo scuro + riflesso chiaro
+        drop = np.zeros((RH, RW), np.float32)
+        spec = np.zeros((RH, RW), np.float32)
+        for _ in range(1400):
+            cx, cy, r = rng.uniform(0, RW), rng.uniform(0, RH), rng.uniform(0.8, 4.2)
+            x0, x1, y0, y1 = int(max(cx - r - 2, 0)), int(min(cx + r + 3, RW)), int(max(cy - r - 2, 0)), int(min(cy + r + 3, RH))
+            if x0 >= x1 or y0 >= y1:
+                continue
+            d = np.sqrt((XX[y0:y1, x0:x1] - cx) ** 2 + (YY[y0:y1, x0:x1] - cy) ** 2)
+            drop[y0:y1, x0:x1] = np.maximum(drop[y0:y1, x0:x1], smoothstep(r, r - 1.0, d))
+            ds = np.sqrt((XX[y0:y1, x0:x1] - cx + r * 0.35) ** 2 + (YY[y0:y1, x0:x1] - cy + r * 0.35) ** 2)
+            spec[y0:y1, x0:x1] = np.maximum(spec[y0:y1, x0:x1], smoothstep(r * 0.35, 0, ds))
+        L["drop"], L["spec"] = drop, spec
+        L["run"] = np.c_[rng.uniform(20, RW - 20, 9), rng.uniform(0, 1, 9), rng.uniform(0.04, 0.11, 9)]
+    if style == "lamp":
+        n = 1100
+        L["rain"] = np.c_[rng.uniform(-200, RW, n), rng.uniform(0, RH, n), rng.uniform(900, 1500, n),
+                          rng.integers(6, 16, n)]
+        # figura sola, di spalle, mani in tasca, sotto il lampione
+        fx, gy, h = RW * 0.42, RH * 0.865, RH * 0.155
+        head = np.sqrt((XX - fx) ** 2 + ((YY - (gy - h + 11)) * 1.05) ** 2) < 12
+        t = (YY - (gy - h + 20)) / (h * 0.52)
+        body = (t >= 0) & (t <= 1) & (np.abs(XX - fx) < 17 + 6 * np.sin(np.clip(t, 0, 1) * 2.4))
+        legs = (YY >= gy - h * 0.44) & (YY <= gy) & ((np.abs(XX - (fx - 8)) < 6) | (np.abs(XX - (fx + 8)) < 6))
+        from scipy.ndimage import gaussian_filter
+        fig = gaussian_filter((head | body | legs).astype(np.float32), 0.8)
+        L["fig"] = fig
+        L["shadow"] = gaussian_filter(((np.abs(XX - fx + (YY - gy) * 2.2) < 16) & (YY > gy) & (YY < gy + 55))
+                                      .astype(np.float32), 4)
+    if style == "moon":
+        L["stars"] = np.c_[rng.uniform(0, RW, 160), rng.uniform(0, RH * 0.55, 160), rng.uniform(0, 6.28, 160),
+                           rng.uniform(0.2, 1, 160)]
+    LAYERS[key] = L
+    return L
+
+
+def sky_grad(top, bottom, y0=0.0, y1=1.0):
+    t = np.clip((YY / RH - y0) / (y1 - y0), 0, 1)[..., None]
+    return np.array(top, np.float32) * (1 - t) + np.array(bottom, np.float32) * t
+
+
+def bg_rain(f, seed):
+    L = layers("rain", seed)
+    t, rms, bass = f["t"], f["rms"], f["bass"]
+    img = sky_grad((7, 10, 20), (16, 22, 38))
+    sh_far, sh_near = int(t * 4) % (2 * RW), int(t * 10) % (2 * RW)
+    img += np.roll(L["far"], sh_far, axis=1)[:, :RW] * (0.7 + 0.5 * rms)
+    img += np.roll(L["near"], -sh_near, axis=1)[:, :RW] * (0.6 + 0.6 * bass)
+    # pioggia fuori: strisce sottili diagonali
+    streak = samp(T["d"], XX * 6 + YY * 0.9, YY * 0.18 - t * 140)
+    img += (smoothstep(0.78, 0.95, streak) * 26)[..., None] * np.array([0.7, 0.8, 1.0])
+    # vetro: gocce che ingrandiscono la luce dietro + riflesso
+    img = img * (1 + 0.9 * L["drop"])[..., None] + (L["drop"] * 7)[..., None] * np.array([0.7, 0.8, 1.0])
+    img += (L["spec"] * 32)[..., None]
+    # gocce che scivolano con la scia
+    for x0, y0, v in L["run"]:
+        y = ((y0 + v * t) % 1.25 - 0.12) * RH
+        x = x0 + 3 * np.sin(y * 0.03 + x0)
+        _disk(img, x, y, 3.6, (180, 195, 230), 0.55)
+        a, b = int(max(y - 140, 0)), int(min(y, RH))
+        if b > a:
+            xs = slice(int(max(x - 3, 0)), int(min(x + 4, RW)))
+            tr = np.exp(-((XX[a:b, xs] - x) / 1.2) ** 2) * np.linspace(0, 1, b - a)[:, None]
+            img[a:b, xs] = img[a:b, xs] * (1 + 0.6 * tr[..., None]) + tr[..., None] * 25
+    return img * np.array([0.92, 0.97, 1.08])
+
+
+def bg_lamp(f, seed):
+    L = layers("lamp", seed)
+    t, k, rms, on = f["t"], f["k"], f["rms"], f["onset"]
+    lx, ly, gy = RW * 0.70, RH * 0.20, RH * 0.865
+    img = sky_grad((5, 7, 14), (15, 20, 32), 0, 0.86)
+    fog = samp(T["a"], XX * 0.45 + t * 9, YY * 0.45 + t * 2)
+    img += (fog * 14)[..., None] * np.array([0.6, 0.75, 1.0])
+    # lampione che sfarfalla sugli attacchi
+    h = np.sin(k * 12.9898) * 43758.5453
+    I = (0.8 + 0.3 * rms) * (1 - 0.55 * on * ((h - np.floor(h)) > 0.45))
+    dx, dy = XX - lx, YY - ly
+    d = np.sqrt(dx ** 2 + dy ** 2)
+    ang = np.abs(dx) / np.maximum(dy, 1)
+    cone = (dy > 0) * smoothstep(0.52, 0.22, ang) * np.exp(-dy / (RH * 0.9))
+    lampc = np.array([236, 196, 146])
+    img += ((cone * (0.35 + 0.65 * fog) * 0.55 + np.exp(-d / 70) * 0.35 + np.exp(-(d / 14) ** 2)) * I * 160)[..., None] * lampc / 255
+    # terreno bagnato + riflesso del lampione
+    g = YY > gy
+    rip = samp(T["c"], XX * 2.5, YY * 9 + t * 25)
+    refl = np.exp(-((XX - lx) / (16 + (YY - gy) * 0.4)) ** 2) * np.exp(-(YY - gy) / 90) * smoothstep(0.35, 0.7, rip)
+    ground = np.array([9, 11, 15]) + (refl * I * 170)[..., None] * lampc / 255 + (cone * I * 40)[..., None] * lampc / 255
+    img = np.where(g[..., None], ground, img)
+    # palo e braccio
+    pole = ((np.abs(XX - (lx + 58)) < 3.5) & (YY > ly - 14) & (YY < gy + 2)) | \
+           ((YY > ly - 16) & (YY < ly - 11) & (XX > lx - 4) & (XX < lx + 61)) | \
+           ((np.abs(XX - lx) < 12 - (ly - YY) * 0.9) & (YY > ly - 12) & (YY < ly + 1))
+    img = np.where(pole[..., None], img * 0.15 + 4, img)
+    # figura e ombra
+    img = img * (1 - 0.6 * L["shadow"])[..., None]
+    img = img * (1 - 0.96 * L["fig"])[..., None] + (L["fig"] * 3)[..., None]
+    # pioggia: visibile soprattutto dentro il cono di luce
+    r = L["rain"]
+    y = (r[:, 1] + r[:, 2] * t * (0.9 + 0.2 * rms)) % RH
+    x = r[:, 0] + y * 0.12
+    buf = np.zeros((RH, RW), np.float32)
+    for j in range(16):
+        yy = (y - j).astype(int)
+        xx = (x - j * 0.12).astype(int)
+        ok = (j < r[:, 3]) & (yy >= 0) & (yy < RH) & (xx >= 0) & (xx < RW)
+        np.add.at(buf, (yy[ok], xx[ok]), 1.0 - j / 16)
+    lit = 10 + 230 * cone * I
+    img += (buf * lit)[..., None] * np.array([0.85, 0.88, 1.0])
+    return img
+
+
+def bg_moon(f, seed):
+    L = layers("moon", seed)
+    t, rms, bass = f["t"], f["rms"], f["bass"]
+    hy = RH * 0.66
+    mx, my, mr = RW * 0.36, RH * 0.27, 44
+    img = sky_grad((4, 6, 14), (22, 30, 48), 0, 0.66)
+    for sx, sy, ph, a in L["stars"]:
+        if 0 <= int(sy) < RH:
+            img[int(sy), int(sx)] += 150 * a * (0.6 + 0.4 * np.sin(t * 2 + ph))
+    d = np.sqrt((XX - mx) ** 2 + (YY - my) ** 2)
+    crat = samp(T["d"], XX * 3, YY * 3)
+    disk = smoothstep(mr, mr - 1.5, d)
+    halo = np.exp(-np.maximum(d - mr, 0) / 70) * (0.45 + 0.35 * bass)
+    img += (halo * 70)[..., None] * np.array([0.75, 0.85, 1.0])
+    img = img * (1 - disk[..., None]) + disk[..., None] * (np.array([214, 222, 236]) * (0.86 + 0.14 * crat)[..., None])
+    # nuvole lente che passano davanti alla luna, bordi illuminati vicino alla luna
+    c = smoothstep(0.48, 0.72, samp(T["a"], XX * 0.5 + t * 5 + seed * 40, YY * 1.3))
+    lit = np.exp(-d / 160)
+    img = img * (1 - 0.82 * c)[..., None] + (c * (10 + 90 * lit))[..., None] * np.array([0.7, 0.78, 0.95])
+    # mare: colonna di luce che tremola
+    sea = YY > hy
+    w = 8 + (YY - hy) * 0.32
+    col = np.exp(-((XX - mx) / w) ** 2)
+    dz = np.maximum(YY - hy, 0)
+    per = 40 / (6 + dz)                          # prospettiva: onde fitte all'orizzonte, larghe in primo piano
+    rip = samp(T["e"], (XX - mx) * 0.6 * per + t * 2, 70 * np.log1p(dz / 4) - t * 5)
+    spark = col * (0.08 + smoothstep(0.52, 0.66, rip)) * (0.55 + 0.5 * rms)
+    water = sky_grad((14, 20, 34), (4, 6, 11), 0.66, 1.0) + (spark * 220)[..., None] * np.array([0.85, 0.9, 1.0])
+    img = np.where(sea[..., None], water, img)
+    img += (np.exp(-((YY - hy) / 4) ** 2) * 18)[..., None] * np.array([0.7, 0.8, 1.0])
+    return img
+
+
+STYLES.update({"rain": bg_rain, "lamp": bg_lamp, "moon": bg_moon})
+WARM = {"smoke", "tiles"}
+
+
+def finish(img, i, f, warm=True):
     rng = np.random.default_rng(i * 7919 + 17)
     # vignettatura + sbavatura calda a sinistra (light leak) sui bassi
     vig = 1 - 0.75 * (((XX / RW - 0.5) * 1.3) ** 2 + ((YY / RH - 0.47) * 1.05) ** 2)
@@ -370,8 +594,10 @@ def finish(img, i, f):
     band = 0.62 * np.exp(-((YY / RH - 0.60) / 0.11) ** 2) + 0.45 * np.exp(-((YY / RH - 0.08) / 0.06) ** 2)
     img = img * (1 - band)[..., None]
     leak = np.exp(-((XX / RW) / 0.18) ** 2) * (0.08 + 0.3 * f["bass"])
-    img = img + leak[..., None] * np.array([90, 46, 12])
-    # graffi e polvere da pellicola
+    img = img + leak[..., None] * (np.array([90, 46, 12]) if warm else np.array([14, 22, 46]))
+    # graffi e polvere da pellicola (solo negli stili caldi)
+    if not warm:
+        return np.clip(img * (1 + 0.015 * rng.standard_normal()), 0, 255).astype(np.uint8)
     if rng.random() < 0.35:
         x = rng.integers(0, RW)
         img[:, x:x + 1] = img[:, x:x + 1] * 0.6 + 70
@@ -394,19 +620,20 @@ def _frame(i):
     feat, a = _JOB["feat"], _JOB["a"]
     k = min(a + i, len(feat["rms"]) - 1)
     f = {key: feat[key][k] for key in feat}
+    f["t"], f["k"] = i / FPS + _JOB["seed"] * 37.0, i
     img = STYLES[_JOB["style"]](f, _JOB["seed"])
-    return finish(img, i, f).tobytes()
+    return finish(img, i, f, _JOB["style"] in WARM).tobytes()
 
 
 # ----------------------------------------------------------------------------- render
-def render(audio, start, dur, feat, words, out, style, seed, title, artist, workers):
+def render(audio, start, dur, feat, words, out, style, seed, title, artist, workers, accent="F2A64A"):
     with tempfile.TemporaryDirectory() as td:
         seg = Path(td) / "seg.wav"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(audio),
                         "-af", f"afade=t=in:d=0.04,afade=t=out:st={dur - 1.2:.3f}:d=1.2,"
                                "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "48000", "-ac", "2", str(seg)], check=True)
         ass = Path(td) / "lyr.ass"
-        nch = write_ass(words, start, dur, ass, title, artist)
+        nch = write_ass(words, start, dur, ass, title, artist, accent)
         n = int(round(dur * FPS))
         vf = (f"scale={W}:{H}:flags=lanczos,noise=alls=9:allf=t,"
               f"subtitles={ass}:fontsdir={FONT_DIR},fade=t=in:d=0.25,fade=t=out:st={dur - 0.6:.3f}:d=0.6,format=yuv420p")
@@ -433,12 +660,14 @@ def main():
     ap.add_argument("--count", type=int, default=3)
     ap.add_argument("--dur", type=float, default=25)
     ap.add_argument("--starts", help="inizi scelti a mano, es. 32,71.5 oppure inizio:fine, es. 47.6:72.1")
-    ap.add_argument("--styles", default="smoke,tiles", help="stili a rotazione: smoke,tiles")
+    ap.add_argument("--styles", default="smoke,tiles", help="stili a rotazione: smoke,tiles (caldi) | rain,lamp,moon (sad)")
     ap.add_argument("--title", default="")
     ap.add_argument("--artist", default="")
     ap.add_argument("--model", default="medium")
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--name", help="prefisso dei file in uscita")
+    ap.add_argument("--accent", help="colore della parola cantata, RRGGBB (default ambra; azzurro per gli stili sad)")
+    ap.add_argument("--first", type=int, default=1, help="numero del primo short (per non sovrascrivere i precedenti)")
     args = ap.parse_args()
 
     audio = Path(args.audio)
@@ -465,8 +694,9 @@ def main():
     report = []
     for k, (s, dur) in enumerate(segs):
         style = styles[k % len(styles)]
-        dst = out / f"{name}_short{k + 1:02d}.mp4"
-        nch = render(audio, s, dur, feat, words, dst, style, k + 1, args.title, args.artist, args.workers)
+        dst = out / f"{name}_short{k + args.first:02d}.mp4"
+        accent = args.accent or ("F2A64A" if style in WARM else "A9CFFF")
+        nch = render(audio, s, dur, feat, words, dst, style, k + 1, args.title, args.artist, args.workers, accent)
         line = f"{dst.name}: {s:.1f}s → {s + dur:.1f}s, stile {style}, {nch} righe di testo"
         print(line)
         report.append({"file": dst.name, "start": round(s, 2), "dur": dur, "style": style})
